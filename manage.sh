@@ -590,9 +590,10 @@ finally:
         rm -f "/tmp/.env.webapp.bak"
     fi
 
-    # Sync DB_TYPE and credentials into WEBAPP_ENV to keep both in sync
+    # Sync DB_TYPE, credentials, and production DJANGO_DEBUG=0 into WEBAPP_ENV
     if [[ -f "$WEBAPP_ENV" ]]; then
         load_webapp_lib
+        webapp_set_env_value "DJANGO_DEBUG" "0"
         webapp_set_env_value "DB_TYPE" "$cur_db_type"
         for key in DB_NAME DB_USER DB_PASS DB_HOST DB_PORT; do
             val=$(get_env_value "$key")
