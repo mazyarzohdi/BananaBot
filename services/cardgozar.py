@@ -1,12 +1,13 @@
 """CardGozar (کارت‌گذر) P2P Payment Gateway Client.
 
-Implements official REST API v1 for CardGozar (https://cardgozar.ir/dashboard/api-docs)
+Implements official REST API v1 for CardGozar (https://cardgozar.ir/docs/)
 including payment creation, verification, public live polling, and HMAC-SHA256
 webhook signature validation.
 """
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import ssl
@@ -49,6 +50,133 @@ def is_cardgozar_paid(data: Any) -> bool:
         return False
     raw_status = str(data.get("status", "")).strip().lower()
     return raw_status in ("paid", "completed", "settled")
+
+
+_LOCAL_HOSTNAMES = frozenset({
+    "localhost",
+    "localhost.localdomain",
+    "ip6-localhost",
+    "ip6-loopback",
+})
+
+_BLOCKED_HOST_SUFFIXES = (
+    ".local",
+    ".localhost",
+    ".internal",
+    ".lan",
+    ".home",
+    ".localdomain",
+    ".arpa",
+    ".test",
+    ".invalid",
+    ".example",
+)
+
+_SSRF_CALLBACK_MARKERS = (
+    "callback_url",
+    "ssrf",
+    "دامنه‌های محلی",
+    "دامنههای محلی",
+    "شبکه داخلی",
+    "آی‌پی‌های خصوصی",
+    "آیپیهای خصوصی",
+)
+
+
+def _is_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Returns True only if the IP address is globally routable (not private/local/reserved)."""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        if not _is_public_ip(ip_obj.ipv4_mapped):
+            return False
+    return bool(
+        ip_obj.is_global
+        and not ip_obj.is_private
+        and not ip_obj.is_loopback
+        and not ip_obj.is_link_local
+        and not ip_obj.is_multicast
+        and not ip_obj.is_reserved
+        and not ip_obj.is_unspecified
+    )
+
+
+def sanitize_callback_url(callback_url: str | None) -> str | None:
+    """Validates and normalizes a CardGozar callback_url against anti-SSRF rules.
+
+    Rejects non-http(s) schemes, localhost/internal hostnames, single-label
+    hostnames, and private/loopback/link-local/reserved IP literals. Strips
+    redundant default ports (:80 / :443) and ensures a trailing slash on the
+    BananaBot CardGozar callback path to avoid 301 redirects (which CardGozar
+    anti-SSRF webhook delivery does not follow).
+    """
+    if not callback_url:
+        return None
+    cb = str(callback_url).strip()
+    if not cb:
+        return None
+
+    try:
+        parsed = urllib.parse.urlparse(cb)
+    except Exception:
+        return None
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if not host or host in _LOCAL_HOSTNAMES or any(host.endswith(sfx) for sfx in _BLOCKED_HOST_SUFFIXES):
+        return None
+
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        # Must be a multi-label domain name (rejects single-label internal hosts like "web" or "panel")
+        if "." not in host:
+            return None
+        formatted_host = host
+    else:
+        if not _is_public_ip(ip_obj):
+            return None
+        formatted_host = f"[{ip_obj.compressed}]" if ip_obj.version == 6 else ip_obj.compressed
+
+    # Omit redundant default ports so the final URL matches standard canonical endpoints
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        port = None
+
+    netloc = f"{formatted_host}:{port}" if port is not None else formatted_host
+    if parsed.username:
+        auth = urllib.parse.quote(parsed.username, safe="")
+        if parsed.password:
+            auth = f"{auth}:{urllib.parse.quote(parsed.password, safe='')}"
+        netloc = f"{auth}@{netloc}"
+
+    path = parsed.path or ""
+    if path.rstrip("/").endswith("/api/payments/cardgozar/callback") and not path.endswith("/"):
+        path = f"{path}/"
+
+    return urllib.parse.urlunparse((scheme, netloc, path, parsed.params, parsed.query, ""))
+
+
+def _is_callback_url_rejection(status: int, data: dict[str, Any], err_msg: str) -> bool:
+    """Detects whether a 400 error from CardGozar was caused by callback_url validation/SSRF checks."""
+    if status != 400:
+        return False
+    if isinstance(data, dict) and "callback_url" in data:
+        return True
+
+    parts = [err_msg]
+    if isinstance(data, dict):
+        for key in ("error", "detail", "message", "callback_url"):
+            val = data.get(key)
+            if val:
+                parts.append(val if isinstance(val, str) else json.dumps(val, ensure_ascii=False))
+    combined = " ".join(parts).lower()
+    return any(marker in combined for marker in _SSRF_CALLBACK_MARKERS)
 
 
 
@@ -109,66 +237,99 @@ class CardGozarClient:
         if not self.api_key:
             raise CardGozarError("کلید API کارت‌گذر تنظیم نشده است.")
 
+        amount_rials = int(amount_rials)
         if amount_rials <= 0:
             raise CardGozarError("مبلغ پرداخت باید بزرگ‌تر از صفر باشد.")
+        if amount_rials < 10_000:
+            raise CardGozarError("حداقل مبلغ قابل پرداخت در درگاه کارت‌گذر ۱,۰۰۰ تومان (۱۰,۰۰۰ ریال) است.")
+        if amount_rials > 500_000_000:
+            raise CardGozarError("حداکثر سقف مجاز پرداخت کارت‌به‌کارت ۵۰,۰۰۰,۰۰۰ تومان (۵۰۰,۰۰۰,۰۰۰ ریال) است.")
 
         url = f"{self.base_url}/api/v1/payments/create/"
         payload: dict[str, Any] = {
-            "amount": int(amount_rials),
+            "amount": amount_rials,
         }
-        if callback_url:
-            cb = str(callback_url).strip()
-            lowered = cb.lower()
-            # CardGozar rejects private IPs and localhost with validation error
-            if not any(bad in lowered for bad in ("127.0.0.1", "localhost", "192.168.", "10.0.", "172.16.")):
-                if lowered.startswith("http://") or lowered.startswith("https://"):
-                    payload["callback_url"] = cb
+        clean_cb = sanitize_callback_url(callback_url)
+        if clean_cb:
+            payload["callback_url"] = clean_cb
+        elif callback_url and str(callback_url).strip():
+            logger.warning(
+                "Omitting local/private/invalid CardGozar callback_url (%s); using background polling instead.",
+                str(callback_url).strip(),
+            )
         if order_id:
-            payload["order_id"] = str(order_id)
+            payload["order_id"] = str(order_id)[:100]
         if description:
             payload["description"] = description[:500]
 
+        async def _post_create(
+            session: "aiohttp.ClientSession", req_payload: dict[str, Any]
+        ) -> tuple[int, dict[str, Any], str]:
+            async with session.post(
+                url,
+                json=req_payload,
+                headers=self._headers(with_auth=True),
+            ) as resp:
+                status = resp.status
+                try:
+                    data = await resp.json()
+                    if not isinstance(data, dict):
+                        data = {"error": str(data)}
+                except Exception:
+                    text = await resp.text()
+                    if "<html" in text.lower() or "<!doctype" in text.lower():
+                        logger.warning("CardGozar create returned HTML response (HTTP %s): %s", status, text[:300])
+                        clean_err = f"پاسخ سرور درگاه نامعتبر بود (کد وضعیت: {status})"
+                    else:
+                        clean_err = text[:200]
+                    data = {"error": clean_err}
+
+                raw_err = data.get("error") or data.get("detail") or data.get("message") or ""
+                if isinstance(raw_err, list):
+                    err_msg = " ".join(str(item) for item in raw_err)
+                elif isinstance(raw_err, dict):
+                    err_msg = json.dumps(raw_err, ensure_ascii=False)
+                else:
+                    err_msg = str(raw_err)
+                if "<html" in err_msg.lower() or "<!doctype" in err_msg.lower():
+                    err_msg = f"پاسخ سرور درگاه نامعتبر بود (کد وضعیت: {status})"
+                return status, data, err_msg
+
         async with self._create_session(timeout_secs=timeout) as session:
             try:
-                async with session.post(
-                    url,
-                    json=payload,
-                    headers=self._headers(with_auth=True),
-                ) as resp:
-                    status = resp.status
-                    try:
-                        data = await resp.json()
-                    except Exception:
-                        text = await resp.text()
-                        if "<html" in text.lower() or "<!doctype" in text.lower():
-                            logger.warning("CardGozar create returned HTML response (HTTP %s): %s", status, text[:300])
-                            clean_err = f"پاسخ سرور درگاه نامعتبر بود (کد وضعیت: {status})"
-                        else:
-                            clean_err = text[:200]
-                        data = {"error": clean_err}
-
-                    order_tok = data.get("order_token")
-                    if status in (200, 201) and (data.get("payment_url") or order_tok):
-                        if not data.get("payment_url") and order_tok:
-                            data["payment_url"] = f"https://payments.cardgozar.ir/pay/{order_tok}"
-                        logger.info(
-                            "CardGozar order created: token=%s, final_amount=%s Rials",
-                            data.get("order_token"),
-                            data.get("final_amount"),
+                status, data, err_msg = await _post_create(session, payload)
+                if not (status in (200, 201) and (data.get("payment_url") or data.get("order_token"))):
+                    if "callback_url" in payload and _is_callback_url_rejection(status, data, err_msg):
+                        logger.warning(
+                            "CardGozar rejected callback_url (%s); retrying order creation without callback_url "
+                            "(polling & manual verification remain active): %s",
+                            clean_cb,
+                            err_msg or data,
                         )
-                        return data
+                        retry_payload = {k: v for k, v in payload.items() if k != "callback_url"}
+                        status, data, err_msg = await _post_create(session, retry_payload)
 
-                    err_msg = data.get("error") or data.get("detail") or data.get("message")
-                    if isinstance(err_msg, str) and ("<html" in err_msg.lower() or "<!doctype" in err_msg.lower()):
-                        err_msg = f"پاسخ سرور درگاه نامعتبر بود (کد وضعیت: {status})"
-                    if status == 401:
-                        err_msg = "کلید API کارت‌گذر نامعتبر است یا غیرفعال شده است."
-                    elif status == 403:
-                        err_msg = "درگاه کارت‌گذر به دلیل سقف بدهی معلق است. لطفاً کیف‌پول کارت‌گذر را شارژ کنید."
-                    elif not err_msg:
-                        err_msg = f"خطا در ایجاد سفارش درگاه کارت‌گذر (کد وضعیت: {status})"
+                order_tok = data.get("order_token")
+                if status in (200, 201) and (data.get("payment_url") or order_tok):
+                    if not data.get("payment_url") and order_tok:
+                        data["payment_url"] = f"https://payments.cardgozar.ir/pay/{order_tok}"
+                    logger.info(
+                        "CardGozar order created: token=%s, final_amount=%s Rials",
+                        data.get("order_token"),
+                        data.get("final_amount"),
+                    )
+                    return data
 
-                    raise CardGozarError(err_msg, status_code=status, response_data=data)
+                if status == 401:
+                    err_msg = "کلید API کارت‌گذر نامعتبر است یا غیرفعال شده است."
+                elif status == 403:
+                    err_msg = err_msg or "درگاه کارت‌گذر به دلیل سقف بدهی معلق است. لطفاً کیف‌پول کارت‌گذر را شارژ کنید."
+                elif status == 429:
+                    err_msg = err_msg or "تعداد درخواست‌ها به درگاه کارت‌گذر بیش از حد مجاز است. لطفاً چند لحظه بعد دوباره تلاش کنید."
+                elif not err_msg:
+                    err_msg = f"خطا در ایجاد سفارش درگاه کارت‌گذر (کد وضعیت: {status})"
+
+                raise CardGozarError(err_msg, status_code=status, response_data=data)
 
             except aiohttp.ClientError as exc:
                 logger.error("Connection error to CardGozar create endpoint: %s", exc)
@@ -313,6 +474,9 @@ class CardGozarClient:
     def verify_webhook_signature(self, raw_body: bytes, signature_header: str) -> bool:
         """Verifies the HMAC-SHA256 signature sent with CardGozar webhook.
 
+        Per CardGozar API v1 docs, X-CardGozar-Signature is computed using HMAC-SHA256
+        with the merchant's active API key (secret_key is also checked as legacy fallback).
+
         Args:
             raw_body: Exact raw bytes of incoming POST request body.
             signature_header: Value of X-CardGozar-Signature header.
@@ -320,20 +484,27 @@ class CardGozarClient:
         Returns:
             True if valid, False otherwise.
         """
-        if not self.secret_key:
-            logger.warning("CardGozar secret_key is not configured; cannot verify signature.")
+        candidate_keys = list(dict.fromkeys(k for k in (self.api_key, self.secret_key) if k))
+        if not candidate_keys:
+            logger.warning("CardGozar api_key/secret_key not configured; cannot verify signature.")
             return False
 
-        if not signature_header:
+        sig_clean = (signature_header or "").strip()
+        if not sig_clean:
             return False
+        if sig_clean.lower().startswith("sha256="):
+            sig_clean = sig_clean[7:].strip()
 
-        computed = hmac.new(
-            self.secret_key.encode("utf-8"),
-            raw_body,
-            hashlib.sha256,
-        ).hexdigest()
+        for key in candidate_keys:
+            computed = hmac.new(
+                key.encode("utf-8"),
+                raw_body,
+                hashlib.sha256,
+            ).hexdigest()
+            if hmac.compare_digest(computed.lower(), sig_clean.lower()):
+                return True
 
-        return hmac.compare_digest(computed.lower(), signature_header.strip().lower())
+        return False
 
     async def test_connection(self) -> tuple[bool, str]:
         """Tests whether the API key is recognized and connection works."""
@@ -342,12 +513,11 @@ class CardGozarClient:
 
         # Call verify with a dummy token to test authentication
         url = f"{self.base_url}/api/v1/payments/verify/test_connection_ping/"
-        async with aiohttp.ClientSession() as session:
+        async with self._create_session(timeout_secs=10) as session:
             try:
                 async with session.get(
                     url,
                     headers=self._headers(with_auth=True),
-                    timeout=aiohttp.ClientTimeout(total=10),
                 ) as resp:
                     if resp.status == 401:
                         return False, "کلید API نامعتبر است (کد ۴۰۱ Unauthorized)."
@@ -356,6 +526,8 @@ class CardGozarClient:
                         return True, "ارتباط با موفقیت برقرار شد و کلید API معتبر است."
                     if resp.status == 403:
                         return False, "درگاه به دلیل سقف بدهی معلق است (کد ۴۰۳ Forbidden)."
+                    if resp.status == 429:
+                        return False, "تعداد درخواست‌ها به سرور کارت‌گذر بیش از حد مجاز است (کد ۴۲۹)."
                     return False, f"پاسخ غیرمنتظره از سرور: کد {resp.status}"
             except Exception as exc:
                 return False, f"خطا در برقراری ارتباط با سرور: {exc}"

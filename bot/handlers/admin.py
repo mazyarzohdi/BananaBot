@@ -67,7 +67,7 @@ from bot.keyboards import (
 from bot.messages import t
 from config import get_settings
 from database import get_db
-from services.cardgozar import CardGozarClient, CardGozarError
+from services.cardgozar import CardGozarClient, CardGozarError, sanitize_callback_url
 from services.xui_client import XUIClient
 from utils.helpers import (
     build_sub_link_template,
@@ -2324,11 +2324,11 @@ _SETTINGS_META = {
     },
     "cardgozar_secret_key": {
         "label": "🔐 کلید Secret کارت‌گذر",
-        "hint": "کلید محرمانه (Secret Key) جهت اعتبارسنجی امضای دیجیتال وبهوک (HMAC SHA-256).",
+        "hint": "اختیاری — در نسخه جدید API کارت‌گذر، امضای وب‌هوک با همان کلید API (cg_live_...) انجام می‌شود. برای پاک‌کردن - بفرستید.",
     },
     "cardgozar_callback_url": {
         "label": "🌐 آدرس Callback کارت‌گذر",
-        "hint": "آدرس بازگشت خریدار و مقصد وب‌هوک. در صورت خالی بودن، خودکار از PANEL_URL ساخته می‌شود.",
+        "hint": "آدرس عمومی (ترجیحاً https:// و بدون آی‌پی خصوصی/لوکال و با اسلش پایانی /) برای بازگشت خریدار و وب‌هوک.\nدر صورت خالی بودن، خودکار از PANEL_URL ساخته می‌شود و اگر توسط ضد-SSRF کارت‌گذر رد شود، ربات به‌صورت خودکار با استعلام دوره‌ای پرداخت را تایید می‌کند. برای پاک‌کردن - بفرستید.",
     },
     "welcome_text":       {"label": "👋 متن خوش‌آمد",            "hint": "متن پیامی که کاربران تازه‌وارد دریافت می‌کنند."},
     "support_text":       {"label": "🆘 متن پشتیبانی",           "hint": "متن نمایش‌داده‌شده در بخش پشتیبانی."},
@@ -2471,6 +2471,9 @@ async def _payment_gateways_overview_text(db) -> str:
     panel_url = (get_settings().panel_url or "").rstrip("/")
     default_callback = f"{panel_url}/api/payments/cardgozar/callback/" if panel_url else "— (نیاز به تنظیم PANEL_URL)"
     effective_callback = callback_url or default_callback
+    callback_note = ""
+    if effective_callback.startswith("http") and sanitize_callback_url(effective_callback) is None:
+        callback_note = " (⚠️ محلی/خصوصی — تایید از طریق استعلام خودکار)"
 
     lines = [
         "💳 <b>مدیریت درگاه‌های پرداخت و روش‌های تسویه</b>\n",
@@ -2480,7 +2483,7 @@ async def _payment_gateways_overview_text(db) -> str:
         f"• وضعیت درگاه: {'🟢 فعال' if cg_enabled else '🔴 غیرفعال'}",
         f"• کلید API: <code>{api_key[:10] + '...' if len(api_key) > 10 else (api_key or '❌ تنظیم نشده')}</code>",
         f"• کلید Secret: <code>{secret_key[:10] + '...' if len(secret_key) > 10 else (secret_key or '❌ تنظیم نشده')}</code>",
-        f"• آدرس وبهوک / بازگشت: <code>{effective_callback}</code>\n",
+        f"• آدرس وبهوک / بازگشت: <code>{html.escape(effective_callback)}</code>{callback_note}\n",
         "────────────────────",
         "💳 <b>تنظیمات کارت‌به‌کارت دستی (ارسال رسید):</b>",
         f"• وضعیت روش کارت‌به‌کارت: {'🟢 فعال' if card_enabled else '🔴 غیرفعال'}",
@@ -2802,6 +2805,18 @@ async def cfg_save_value(message: Message, state: FSMContext):
         elif not (value.startswith("http://") or value.startswith("https://")):
             await message.answer("❌ لینک باید با http:// یا https:// شروع شود.")
             return
+    if key in ("cardgozar_callback_url", "cardgozar_secret_key") and value == "-":
+        value = ""
+    if key == "cardgozar_callback_url" and value:
+        sanitized = sanitize_callback_url(value)
+        if sanitized is None:
+            await message.answer(
+                "❌ آدرس Callback نامعتبر است. کارت‌گذر استفاده از localhost، دامنه‌های محلی (.local/.internal) "
+                "یا آی‌پی‌های خصوصی را مسدود می‌کند.\n"
+                "لطفاً یک آدرس عمومی معتبر با http:// یا https:// وارد کنید یا برای پاک‌کردن علامت - بفرستید:"
+            )
+            return
+        value = sanitized
     if key == "trial_extra_message" and value == "-":
         value = ""
 

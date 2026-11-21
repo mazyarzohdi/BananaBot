@@ -282,9 +282,10 @@ async def _initiate_cardgozar_payment(
 
     order_token = res.get("order_token")
     payment_url = res.get("payment_url")
-    final_amount_rial = int(res.get("final_amount") or (amount_toman * 10))
+    final_amount_rial = int(res.get("final_amount") or res.get("final_amount_rials") or (amount_toman * 10))
     final_amount_toman = final_amount_rial // 10
-    expires_in_secs = int(res.get("expires_in") or 1800)
+    expires_in_secs = int(res.get("expires_in_seconds") or res.get("expires_in") or 1800)
+    unique_code = str(res.get("unique_code") or str(final_amount_rial)[-4:])
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in_secs)
     expires_at_str = expires_at.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -297,7 +298,7 @@ async def _initiate_cardgozar_payment(
         reseller_plan_id=reseller_plan_id,
         expires_at=expires_at_str,
         gateway_order_token=order_token,
-        gateway_tracking_code=str(final_amount_rial)[-4:],
+        gateway_tracking_code=unique_code,
         gateway_payment_url=payment_url,
     )
 
@@ -313,7 +314,7 @@ async def _initiate_cardgozar_payment(
         base_amount=amount_toman,
         final_amount_toman=final_amount_toman,
         final_amount_rial=final_amount_rial,
-        tracking_code=str(final_amount_rial)[-4:],
+        tracking_code=unique_code,
         expiry_minutes=expires_in_secs // 60,
     )
 

@@ -1363,7 +1363,7 @@ def cardgozar_callback(request: HttpRequest):
         if request.method == "POST":
             raw_body = request.body
             signature = request.META.get("HTTP_X_CARDGOZAR_SIGNATURE", "")
-            if secret_key and not client.verify_webhook_signature(raw_body, signature):
+            if (api_key or secret_key) and not client.verify_webhook_signature(raw_body, signature):
                 logger.warning("CardGozar webhook signature mismatch.")
                 return JsonResponse({"error": "invalid signature"}, status=403)
 
@@ -1407,7 +1407,8 @@ def cardgozar_callback(request: HttpRequest):
                 cur_upd = conn.execute(
                     "UPDATE payments SET status = 'approved', admin_note = ?, "
                     "gateway_ref_id = COALESCE(?, gateway_ref_id), "
-                    "gateway_payer_card = COALESCE(?, gateway_payer_card) "
+                    "gateway_payer_card = COALESCE(?, gateway_payer_card), "
+                    "balance_credited = 1 "
                     "WHERE id = ? AND status = 'pending' AND receipt_file_id IS NULL",
                     (admin_note, ref_id or None, payer_card or None, payment["id"]),
                 )
@@ -1498,13 +1499,6 @@ def cardgozar_callback(request: HttpRequest):
                         payer_card = str(verify_res.get("payer_card") or "")
                 except Exception as exc:
                     logger.warning("verify_payment API check warning for %s: %s", token_to_verify, exc)
-                    try:
-                        stat_res = client.get_payment_status_sync(token_to_verify)
-                        if stat_res and is_cardgozar_paid(stat_res):
-                            is_verified_paid = True
-                            ref_id = str(stat_res.get("ref_id") or stat_res.get("tracking_code") or ref_id)
-                    except Exception as exc2:
-                        logger.warning("get_payment_status fallback check warning for %s: %s", token_to_verify, exc2)
 
             if is_verified_paid:
                 admin_note = "تایید خودکار درگاه کارت‌گذر (بازگشت خریدار)"
@@ -1515,7 +1509,8 @@ def cardgozar_callback(request: HttpRequest):
                     cur_upd = conn.execute(
                         "UPDATE payments SET status = 'approved', admin_note = ?, "
                         "gateway_ref_id = COALESCE(?, gateway_ref_id), "
-                        "gateway_payer_card = COALESCE(?, gateway_payer_card) "
+                        "gateway_payer_card = COALESCE(?, gateway_payer_card), "
+                        "balance_credited = 1 "
                         "WHERE id = ? AND status = 'pending' AND receipt_file_id IS NULL",
                         (admin_note, ref_id or None, payer_card or None, payment["id"]),
                     )
